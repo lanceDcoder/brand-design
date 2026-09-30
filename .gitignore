@@ -7,6 +7,8 @@ ENV/
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 
 # Python cache & build artifacts
 __pycache__/
@@ -20,8 +22,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -37,6 +39,7 @@ htmlcov/
 node_modules/
 .next/
 out/
+*.tsbuildinfo
 
 # Runtime logs and local databases
 logs/
