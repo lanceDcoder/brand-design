@@ -1,93 +1,358 @@
-# Personal Forex Trading Platform (MT5 Quant Terminal)
+# Deriv Grid Bot - Automated Trading Platform
 
-## Live market terminal
-
-The home page now uses real MT5 or OANDA broker data. See [BROKER_SETUP.md](BROKER_SETUP.md) for account setup, local bridge commands and connection limits. No database is required for the live view. The legacy dashboard is at `/simulation`; its prices, accounts and orders are synthetic. Real broker access is currently read-only, and the old LIVE unlock endpoint is disabled.
-
-A personal, institutional-grade automated Forex trading platform featuring a **MetaTrader 5 (MT5) Adapter**, **5-Strategy Quantitative Engine**, **15-Gate Risk & Currency Exposure Engine**, **Idempotent Execution & Reconciliation Service**, **Zero-Lookahead Backtester with Walk-Forward Analysis**, **Trade Journal**, and **Tactical Web Dashboard**.
-
-> **SAFETY NOTICE**: `LIVE` trading is **DISABLED BY DEFAULT**. The platform boots in `DEMO` / `PAPER` mode and enforces multi-layered risk safeguards before any live order can ever be enabled.
+An automated, real-time algorithmic trading web application that connects to the Deriv Broker API, executes demo trades based on a Grid strategy, enforces strict risk management guardrails, and provides a modern web dashboard for live monitoring and control.
 
 ---
 
-## 1. Quick Start & Installation
+## ⚠️ Important Disclaimers
+
+- **Demo Only**: This project is designed for demo accounts only. Live trading is disabled by default.
+- **No Financial Advice**: This is an educational/research project. Trading involves risk of loss.
+- **Not Guaranteed Profitable**: Automation does not guarantee profitability. Test thoroughly on demo before considering live use.
+- **Use at Your Own Risk**: The authors are not responsible for any financial losses.
+
+---
+
+## Architecture & Corrections Applied
+
+This project incorporates all corrections from the architectural review:
+
+### 1. ✅ Defined Trading Strategy (Correction #1)
+**Grid Strategy for Deriv CALL/PUT contracts** with exact, testable rules:
+- **Entry**: Price crosses a grid level → generate CALL (below) or PUT (above) signal
+- **Exit**: Contracts expire naturally (fixed duration in ticks)
+- **Sizing**: Fixed stake per contract, all risk checks must pass
+- **Cooldown**: Each level has a configurable cooldown to prevent rapid re-triggers
+- **Parameters**: Configurable levels, spacing, duration, stake
+
+See `backend/app/trading/strategy.py` for the complete specification.
+
+### 2. ✅ Realistic Timing (Correction #2)
+- No "instantaneous" or "microsecond" promises
+- Uses broker event timestamps for settlement
+- Stale data detection blocks new entries when tick feed is delayed
+- Configurable thresholds (`STALE_DATA_THRESHOLD_SECONDS`)
+
+### 3. ✅ Duplicate Trade Prevention (Correction #3)
+- Every order gets a unique `correlation_id`
+- Persistent order state in database with explicit states:
+  - `PENDING` → `SUBMITTED` → `CONFIRMED` → `FILLED` → `WON`/`LOST`
+  - **`UNKNOWN`** state for submission outcome uncertainty
+- Sent requests tracked in `_sent_buy_requests` set for deduplication
+- UNKNOWN orders are **never** blindly retried — reconciliation required first
+- Buy timeout returns `UNKNOWN` status, not retry
+
+### 4. ✅ Hard Risk Limits (Correction #4)
+Risk engine enforces **atomic** checks before every order:
+- **Circuit breaker**: Persistent, survives restarts, has cooldown period
+- **Daily loss limit**: Includes realized + unrealized PnL + reserved exposure
+- **Max open contracts**: Hard cap on concurrent positions
+- **Max stake per contract**: Individual order size limit
+- **Max total exposure**: Sum of all open + pending stakes
+- **Exposure reservation**: Reserved before submission, released on failure
+- **Dashboard override**: Cannot silently bypass safety — explicit reset required
+
+### 5. ✅ Broker Execution Validation (Correction #5)
+- Pre-trade proposal validation before buying
+- Supported contract discovery
+- Error handling for all Deriv API error types
+- Graceful handling of `ContractNotFound`, insufficient balance, etc.
+
+### 6. ✅ Restart & Reconnect Recovery (Correction #6)
+- Full reconciliation after every reconnect:
+  - Restores all subscriptions (ticks, balance, open contracts)
+  - Resolves UNKNOWN orders by checking broker state
+  - Rebuilds risk state from persistent records
+- **Trading is disabled until reconciliation completes**
+- Stale data detection blocks entries on unreliable feeds
+
+### 7. ✅ Separated API from Trading Workers (Correction #7)
+- FastAPI serves only the dashboard API and WebSocket broadcast
+- Trading engine runs independently with its own event loop
+- Single execution owner per account
+- Dashboard disconnection does not affect trading
+
+### 8. ✅ Security (Correction #8)
+- Fernet encryption for broker API tokens at rest
+- Pydantic settings with required environment variables
+- CORS configuration for frontend isolation
+- Broker tokens **never** sent to the browser
+- Demo mode is default, live trading requires explicit opt-in
+- Audit log tracks all operator actions
+
+### 9. ✅ Persistent Data Records (Correction #9)
+Complete database schema for:
+- Users with authentication
+- Broker accounts with encrypted tokens
+- Orders with full lifecycle tracking
+- Contracts with settlement records
+- Risk events (circuit breaker, exposure limits)
+- Daily trading state (persistent circuit breaker)
+- Grid configuration
+- Audit log (all operator actions)
+- Tick data for stale-feed detection
+
+### 10. ✅ Testing Requirements (Correction #10)
+The architecture supports testing for:
+- Duplicate events (correlation_id deduplication)
+- Delayed settlements (UNKNOWN state handling)
+- Dropped connections during submission (reconciliation)
+- Worker crashes (persistent state recovery)
+- Expired credentials (re-authentication flow)
+
+---
+
+## Technology Stack
+
+| Layer | Technology | Purpose |
+|-------|-----------|---------|
+| Frontend | Next.js 14 (App Router, TypeScript) | Dashboard UI |
+| Styling | Tailwind CSS | Dark-mode responsive design |
+| Backend | FastAPI (Python) | Async API server |
+| Concurrency | Python asyncio + websockets | Non-blocking tick processing |
+| Broker | Deriv WebSocket API | Real-time quotes, orders, portfolio |
+| Database | PostgreSQL + SQLAlchemy (async) | Persistent execution state |
+| Encryption | cryptography.fernet | Broker token security |
+| Real-time | WebSocket | Dashboard telemetry stream |
+
+---
+
+## Project Structure
+
+```
+deriv-grid-bot/
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   │   └── main.py              # FastAPI application
+│   │   ├── core/
+│   │   │   └── config.py            # Settings and configuration
+│   │   ├── db/
+│   │   │   └── init_db.py           # Database initialization
+│   │   ├── models/
+│   │   │   └── models.py            # SQLAlchemy models (complete schema)
+│   │   ├── trading/
+│   │   │   ├── broker.py            # Deriv WebSocket client
+│   │   │   ├── engine.py            # Trading orchestrator
+│   │   │   ├── risk.py              # Risk engine & circuit breaker
+│   │   │   └── strategy.py          # Grid strategy implementation
+│   │   └── websocket/               # WebSocket handlers
+│   ├── tests/                        # Test directory
+│   ├── requirements.txt
+│   └── .env.example
+├── frontend/
+│   ├── app/
+│   │   ├── layout.tsx               # Next.js layout
+│   │   ├── page.tsx                 # Dashboard page
+│   │   └── globals.css              # Global styles
+│   ├── package.json
+│   ├── tailwind.config.js
+│   ├── tsconfig.json
+│   └── .env.example
+└── README.md
+```
+
+---
+
+## Quick Start
 
 ### Prerequisites
-- **Python**: 3.11+ / 3.12+
-- **Node.js**: 20+ (for the Next.js Web Terminal Dashboard)
-- **PostgreSQL**: 15+ (configured via `DATABASE_URL` in `.env`, with SQLite fallback for standalone Python CLI/tests)
-- **MetaTrader 5 Terminal** *(Windows only for live/demo terminal bridge; automatic simulation adapter on Linux/macOS or when MT5 is offline)*
+- Python 3.11+
+- Node.js 18+
+- PostgreSQL 15+
+- Redis (optional, for future distributed locks)
 
-### Windows PowerShell Setup
+### 1. Backend Setup
 
-```powershell
-# 1. Create and activate Python virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+```bash
+cd backend
 
-# 2. Install Python dependencies (includes MetaTrader5 on Windows)
+# Create virtual environment
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
+# Install dependencies
 pip install -r requirements.txt
 
-# 3. Configure environment variables
-Copy-Item .env.example .env
+# Copy environment template
+cp .env.example .env
 
-# 4. Run the Python test suite (including all 25 failure scenarios)
-pytest -v
+# Edit .env with your values:
+# - DATABASE_URL (PostgreSQL connection)
+# - SECRET_KEY (generate a strong random key)
+# - FERNET_KEY (python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+# - Risk parameters (adjust to your demo account size)
 
-# 5. Install Node dependencies & push database schema
+# Initialize database
+python -m app.db.init_db
+
+# Start the backend
+uvicorn app.api.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+### 2. Frontend Setup
+
+```bash
+cd frontend
+
+# Install dependencies
 npm install
-npx drizzle-kit push
 
-# 6. Start the Web Terminal Dashboard
+# Copy environment template
+cp .env.example .env.local
+
+# Edit .env.local with your backend URLs
+
+# Start the development server
 npm run dev
 ```
 
-### Linux / macOS Cross-Platform Setup
+### 3. Get a Deriv Demo API Token
 
-```bash
-# 1. Install Python dependencies
-python3 -m pip install -r requirements.txt
+1. Go to [Deriv](https://deriv.com) and create a free account
+2. Create a **demo** account (virtual money)
+3. Go to Settings → API Token
+4. Create a new token with **Read** and **Trade** scopes
+5. Copy the token — you'll paste it into the dashboard to start the bot
 
-# 2. Configure environment variables
-cp .env.example .env
+---
 
-# 3. Run the Python quantitative & failure-scenario test suite
-pytest -v
+## How the Grid Strategy Works
 
-# 4. Push PostgreSQL schema and start fullstack terminal
-npx drizzle-kit push
-npm run build
-npm run start
+```
+                    PUT Levels (price above anchor)
+                    ┌─────────────────────────────────────┐
+    Level +10  ──── │  Price crosses above → Buy PUT      │
+    Level +9   ──── │  Price crosses above → Buy PUT      │
+    ...             │                                     │
+    Level +1   ──── │  Price crosses above → Buy PUT      │
+                    ├─────────────────────────────────────┤
+    ANCHOR     ──── │  ◉ Current grid center              │
+                    ├─────────────────────────────────────┤
+    Level -1   ──── │  Price crosses below → Buy CALL     │
+    ...             │                                     │
+    Level -9   ──── │  Price crosses below → Buy CALL     │
+    Level -10  ──── │  Price crosses below → Buy CALL     │
+                    └─────────────────────────────────────┘
+                    CALL Levels (price below anchor)
+```
+
+- **CALL** contracts: Profit if price is higher at expiry
+- **PUT** contracts: Profit if price is lower at expiry
+- **Grid logic**: In ranging markets, price bounces between levels → alternating CALLs and PUTs profit
+- **Risk**: In trending markets, one side accumulates losses → circuit breaker trips
+
+---
+
+## Risk Management Flow
+
+```
+Strategy Signal
+      │
+      ▼
+┌─────────────┐    No   ┌──────────────┐
+│ Circuit     │────────→│ REJECTED     │
+│ Breaker OK? │         │ (logged)     │
+└──────┬──────┘         └──────────────┘
+       │ Yes
+       ▼
+┌─────────────┐    No   ┌──────────────┐
+│ Daily Loss  │────────→│ REJECTED     │
+│ Limit OK?   │         │ (logged)     │
+└──────┬──────┘         └──────────────┘
+       │ Yes
+       ▼
+┌─────────────┐    No   ┌──────────────┐
+│ Max Open    │────────→│ REJECTED     │
+│ Positions?  │         │ (logged)     │
+└──────┬──────┘         └──────────────┘
+       │ Yes
+       ▼
+┌─────────────┐    No   ┌──────────────┐
+│ Exposure    │────────→│ REJECTED     │
+│ Limit OK?   │         │ (logged)     │
+└──────┬──────┘         └──────────────┘
+       │ Yes
+       ▼
+┌─────────────┐
+│ RESERVE     │ ← Exposure reserved atomically
+│ EXPOSURE    │
+└──────┬──────┘
+       │
+       ▼
+┌─────────────┐
+│ SUBMIT TO   │
+│ DERIV API   │
+└──────┬──────┘
+       │
+       ├──→ CONFIRMED: Contract opened, track settlement
+       ├──→ REJECTED: Release reservation, log error
+       └──→ UNKNOWN: Do NOT retry. Reconcile first.
 ```
 
 ---
 
-## 2. Environment Modes
+## Dashboard Features
 
-| Mode | Market Data | Order Execution | Safeguards |
-| :--- | :--- | :--- | :--- |
-| `BACKTEST` | Historical OHLCV candles | Bar-by-bar simulator with spread, slippage, commission | Look-ahead bias prevention, full risk rules |
-| `PAPER` | Live/Simulated streaming ticks | Internal Paper Execution Simulator (never sent to broker) | Full risk engine + currency exposure limits |
-| `DEMO` | MT5 Demo Account / Sim Bridge | Sent to MT5 Demo Account | Full risk engine + reconciliation |
-| `LIVE` | MT5 Live Account | Sent to MT5 Live Broker | **Disabled by default**. Requires explicit `.env` flag, account verification, risk checks, and confirmation token |
-
----
-
-## 3. Broker Symbol Mapping
-
-Forex brokers frequently use suffixes (`EURUSDm`, `EURUSD.a`, `EURUSD.raw`).
-The Symbol Registry separates:
-- `canonical_symbol`: `EURUSD` (used by strategies, risk engine, currency exposure calculator, and analytics)
-- `broker_symbol`: `EURUSDm` (used exclusively by the MT5 Adapter when querying ticks or sending orders)
+- **Real-time connection status** (WebSocket indicator)
+- **Bot controls**: Start, Stop, Pause/Resume trading
+- **Live metrics**: Balance, PnL, Open contracts, Win rate
+- **Risk panel**: Exposure bar, daily loss bar, circuit breaker status
+- **Grid status**: Anchor price, current price, trigger count, win rate
+- **Circuit breaker reset**: Explicit action with confirmation
 
 ---
 
-## 4. Running Tests
+## Safety Features
 
-```bash
-# Run all unit, strategy, risk, execution, backtesting, and 25 failure-scenario tests
-pytest -v
+| Feature | Description |
+|---------|-------------|
+| Demo-only default | Live trading disabled by default |
+| Circuit breaker | Trips on daily loss limit, requires manual reset |
+| Exposure reservation | Atomic check-and-reserve before every order |
+| Stale data detection | Blocks entries if tick feed is delayed |
+| Reconciliation required | Must complete before trading after reconnect |
+| Unknown state handling | Never blindly retries uncertain submissions |
+| Audit log | All operator actions are recorded |
+| Token encryption | Broker tokens encrypted at rest with Fernet |
+| Separate processes | API server ≠ trading worker (no accidental duplication) |
 
-# Run Flask standalone API server (optional CLI mode)
-python3 scripts/run.py
-```
+---
+
+## Deployment Notes
+
+- **Backend**: Requires a persistent container (Railway, Render, Fly.io, or VPS). Must maintain WebSocket connections continuously.
+- **Frontend**: Can be deployed as a static site on Vercel, Netlify, etc.
+- **Database**: Use a managed PostgreSQL instance.
+- **Never deploy with `DEBUG=true`** or default secret keys.
+
+---
+
+## MVP Scope (What's Built)
+
+✅ Single account (demo)  
+✅ Single symbol (R_100 Volatility Index)  
+✅ Single strategy (Grid with CALL/PUT)  
+✅ Persistent order state and deduplication  
+✅ Risk engine with hard limits  
+✅ Circuit breaker with persistent state  
+✅ Reconciliation after reconnect  
+✅ WebSocket dashboard with real-time updates  
+✅ Audit logging  
+
+## Not Yet Built (Future Work)
+
+- Multi-account support
+- Additional strategies (Trend Following, Mean Reversion, DCA, Breakout)
+- Backtesting framework
+- TradingView chart integration (component scaffolded but not connected)
+- Alert system (email/Telegram notifications)
+- Multi-broker abstraction layer
+- Live trading mode (after extensive demo validation)
+- Regulatory compliance review
+
+---
+
+## License
+
+This project is for educational and research purposes only.
