@@ -1,0 +1,16 @@
+# Local credentials and environment configuration
+backend/.env
+frontend/.env.local
+.env
+.env.*
+!.env.example
+backend/.venv/
+backend/venv/
+frontend/node_modules/
+frontend/.next/
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo
+__pycache__/
+*.py[cod]
+.pytest_cache/
+postgres_data/

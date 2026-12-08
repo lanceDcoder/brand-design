@@ -1,20 +1,33 @@
-"""
-FastAPI application - API server only, separate from trading workers.
+"""Local API and single-process trading engine for the demo dashboard.
 
-Correction #7: API serving is separate from trading execution.
-Trading workers run independently. The API only broadcasts telemetry.
+The engine runs in this API process, so keep this service local-only and run a
+single backend instance for each configured demo account.
 """
 import asyncio
 import logging
-from typing import Optional
+from typing import List, Optional
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from cryptography.fernet import Fernet
+import aiohttp
 
 from app.core.config import settings
 from app.trading.engine import TradingEngine
+from app.trading.broker import DerivAPIError
+from app.models.models import BrokerAccount, AccountMode
+from app.db.init_db import ensure_strategy_key_column
+from app.trading.strategy import BOOM_SYMBOL, BOOM_STRATEGY_KEY, BOOM_STRATEGY_NAME
+from app.api.control_security import (
+    ALLOWED_BROWSER_ORIGINS,
+    is_trusted_control_request,
+)
 
 logging.basicConfig(level=settings.LOG_LEVEL)
 logger = logging.getLogger(__name__)
@@ -26,6 +39,16 @@ async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 # Trading engine (single instance per process)
 trading_engine: Optional[TradingEngine] = None
 
+
+class StartBotRequest(BaseModel):
+    api_token: str = Field(min_length=1, max_length=512)
+    deriv_account_id: str = Field(min_length=1, max_length=64)
+
+
+class ResolveUnknownOrderRequest(BaseModel):
+    contract_id: Optional[int] = Field(default=None, gt=0)
+    confirmed_not_executed: bool = False
+
 # WebSocket connections for dashboard
 active_connections: list[WebSocket] = []
 
@@ -33,12 +56,47 @@ active_connections: list[WebSocket] = []
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifecycle management."""
+    global trading_engine
     logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    async with engine.begin() as conn:
+        await conn.run_sync(ensure_strategy_key_column)
+    async with async_session_factory() as db:
+        account = await db.scalar(
+            select(BrokerAccount).where(
+                BrokerAccount.is_active.is_(True),
+                BrokerAccount.is_trading_enabled.is_(True),
+                BrokerAccount.account_mode == AccountMode.DEMO,
+            ).order_by(BrokerAccount.id.desc())
+        )
+        saved = (account.id, account.account_id, account.api_token_encrypted) if account else None
+    if saved:
+        account_id, deriv_account_id, encrypted_token = saved
+        try:
+            token = Fernet(settings.FERNET_KEY.encode()).decrypt(encrypted_token.encode()).decode()
+            trading_engine = TradingEngine(account_id=account_id, db_session_factory=async_session_factory)
+            await trading_engine.start(token, deriv_account_id)
+            logger.info("Resumed previously activated demo bot")
+        except Exception:
+            logger.exception("Could not resume activated demo bot; entries remain disabled")
+            try:
+                async with async_session_factory() as db:
+                    failed_account = await db.get(BrokerAccount, account_id)
+                    if failed_account:
+                        failed_account.is_trading_enabled = False
+                        await db.commit()
+            except Exception:
+                logger.exception("Could not clear demo activation after startup failure")
+            try:
+                if trading_engine and trading_engine.broker:
+                    await trading_engine.broker.disconnect()
+            except Exception:
+                logger.exception("Could not close failed demo engine connection")
+            finally:
+                trading_engine = None
     yield
     # Shutdown
-    global trading_engine
     if trading_engine and trading_engine.is_running:
-        await trading_engine.stop()
+        await trading_engine.stop(preserve_activation=True)
     await engine.dispose()
     logger.info("Application shutdown complete")
 
@@ -52,11 +110,23 @@ app = FastAPI(
 # CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "https://*.vercel.app"],
-    allow_credentials=True,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-Local-Control"],
 )
+
+
+@app.middleware("http")
+async def reject_cross_origin_controls(request: Request, call_next):
+    """Block browser-originated writes from sites other than the local dashboard."""
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if not is_trusted_control_request(
+            request.headers.get("origin"),
+            request.headers.get("x-local-control"),
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Untrusted dashboard control request"})
+    return await call_next(request)
 
 
 # ── Dependencies ─────────────────────────────────────────────────────────
@@ -87,23 +157,86 @@ async def health():
     }
 
 
+@app.get("/api/market/boom1000")
+async def boom1000_market():
+    """Describe the fixed BOOM1000 multiplier market used by this bot."""
+    return {
+        "symbol": BOOM_SYMBOL,
+        "name": "Boom 1000 Index",
+        "product": "Multipliers",
+        "contract_types": ["MULTUP", "MULTDOWN"],
+        "strategy_key": BOOM_STRATEGY_KEY,
+        "strategy_name": BOOM_STRATEGY_NAME,
+        "timeframes": ["15m", "1h", "4h"],
+        "signal_source": "live ticks",
+        "stake": settings.BOOM_DEFAULT_STAKE,
+        "multiplier": settings.BOOM_MULTIPLIER,
+        "stop_loss_usd": settings.BOOM_STOP_LOSS_USD,
+        "take_profit_usd": settings.BOOM_TAKE_PROFIT_USD,
+        "max_open_positions": settings.MAX_OPEN_CONTRACTS,
+    }
+
+
 @app.post("/api/bot/start")
-async def start_bot(api_token: str):
+async def start_bot(request: StartBotRequest):
     """Start the trading engine."""
     global trading_engine
     
     if trading_engine and trading_engine.is_running:
         raise HTTPException(status_code=400, detail="Bot is already running")
     
-    # Create engine (use account_id=1 for MVP single-account)
-    trading_engine = TradingEngine(account_id=1, db_session_factory=async_session_factory)
+    trading_engine = TradingEngine(account_id=None, db_session_factory=async_session_factory)
     
     try:
-        await trading_engine.start(api_token)
-        return {"status": "started", "message": "Trading engine started successfully"}
-    except Exception as e:
-        logger.error(f"Failed to start bot: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        await trading_engine.start(
+            request.api_token,
+            request.deriv_account_id,
+        )
+        if trading_engine.broker and not trading_engine.broker.is_reconciled:
+            return {
+                "status": "recovery_required",
+                "message": "Bot connected; resolve the ambiguous order before new trading can resume.",
+            }
+        return {"status": "started", "message": "Demo bot is active and trading autonomously"}
+    except Exception as exc:
+        logger.exception("Failed to start demo bot")
+        failed_engine = trading_engine
+        try:
+            if failed_engine.account_id is not None:
+                async with async_session_factory() as db:
+                    failed_account = await db.get(BrokerAccount, failed_engine.account_id)
+                    if failed_account:
+                        failed_account.is_trading_enabled = False
+                        await db.commit()
+        except Exception:
+            logger.exception("Could not clear demo activation after startup failure")
+        finally:
+            try:
+                if failed_engine.broker:
+                    await failed_engine.broker.disconnect()
+            except Exception:
+                logger.exception("Could not close Deriv connection after startup failure")
+            trading_engine = None
+
+        if isinstance(exc, DerivAPIError):
+            if exc.code == "AccountNotFound":
+                detail = "Deriv could not find that Options account ID. Enter the demo Options account ID from Deriv (usually starts with DOT), not a legacy login ID."
+            elif exc.status == 401 or exc.code in {"Unauthorized", "AuthenticationError"}:
+                detail = "Deriv authentication failed. Check the token and confirm it has trade permission."
+            elif exc.status == 403 or exc.code in {"AccessDenied", "UnauthorizedAccess"}:
+                detail = "Deriv denied access. Confirm the token has trade permission and the configured app ID matches its token type."
+            elif exc.code == "ContractBuyValidationError":
+                detail = "Deriv rejected the contract settings. For Boom 1000, use a 100, 200, 300, 400, or 500 multiplier and verify stake and stop/take settings."
+            else:
+                suffix = f" ({exc.code})" if exc.code else ""
+                detail = f"Deriv rejected the request (HTTP {exc.status}{suffix}). Check the account ID and token permissions."
+        elif isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, OSError)):
+            detail = "Could not reach Deriv. Check the internet connection and DERIV_REST_URL, then try again."
+        elif isinstance(exc, SQLAlchemyError):
+            detail = "Deriv connected, but the Supabase database operation failed. Check DATABASE_URL and database availability."
+        else:
+            detail = "Could not initialize the demo bot. See the backend log for the startup error."
+        raise HTTPException(status_code=400, detail=detail) from exc
 
 
 @app.post("/api/bot/stop")
@@ -171,7 +304,7 @@ async def recent_orders(limit: int = 20, db: AsyncSession = Depends(get_db)):
     
     result = await db.execute(
         select(Order)
-        .where(Order.account_id == 1)
+        .where(Order.account_id == (trading_engine.account_id if trading_engine else -1))
         .order_by(Order.created_at.desc())
         .limit(limit)
     )
@@ -194,11 +327,64 @@ async def recent_orders(limit: int = 20, db: AsyncSession = Depends(get_db)):
     ]
 
 
+@app.get("/api/orders/unresolved")
+async def unresolved_orders(db: AsyncSession = Depends(get_db)):
+    """List pending submissions that block safe automated trading."""
+    if not trading_engine or not trading_engine.is_running:
+        return []
+    from sqlalchemy import select
+    from app.models.models import Order, OrderStatus
+
+    result = await db.execute(
+        select(Order)
+        .where(
+            Order.account_id == trading_engine.account_id,
+            Order.status.in_([OrderStatus.PENDING, OrderStatus.SUBMITTED, OrderStatus.UNKNOWN]),
+            Order.deriv_contract_id.is_(None),
+        )
+        .order_by(Order.created_at.asc())
+    )
+    return [
+        {
+            "id": order.id,
+            "symbol": order.symbol,
+            "contract_type": order.contract_type,
+            "stake": order.stake,
+            "duration": order.duration,
+            "duration_unit": order.duration_unit,
+            "created_at": order.created_at.isoformat() if order.created_at else None,
+            "error_message": order.error_message,
+        }
+        for order in result.scalars().all()
+    ]
+
+
+@app.post("/api/orders/{order_id}/resolve")
+async def resolve_unknown_order(order_id: int, request: ResolveUnknownOrderRequest):
+    """Resolve an ambiguous order after the operator checks Deriv account history."""
+    if not trading_engine or not trading_engine.is_running:
+        raise HTTPException(status_code=400, detail="Connect the demo bot before recovering an order")
+    try:
+        return await trading_engine.resolve_unknown_order(
+            order_id=order_id,
+            contract_id=request.contract_id,
+            confirmed_not_executed=request.confirmed_not_executed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 # ── WebSocket for Dashboard ─────────────────────────────────────────────
 
 @app.websocket("/ws/dashboard")
 async def dashboard_websocket(websocket: WebSocket):
     """Real-time telemetry stream for dashboard."""
+    origin = websocket.headers.get("origin")
+    if origin not in ALLOWED_BROWSER_ORIGINS:
+        await websocket.close(code=1008, reason="Untrusted request origin")
+        return
     await websocket.accept()
     active_connections.append(websocket)
     

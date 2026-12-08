@@ -1,13 +1,16 @@
 """Database models for persistent execution state, risk tracking, and audit trail."""
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, DateTime, Enum, Text,
-    ForeignKey, BigInteger, Index, JSON
+    ForeignKey, BigInteger, Index, JSON, MetaData
 )
 from sqlalchemy.orm import relationship, declarative_base
 from sqlalchemy.sql import func
 import enum
 
-Base = declarative_base()
+# Keep this bot's tables separate from other applications sharing the same
+# Supabase/PostgreSQL project (for example, a public.orders table with a
+# different schema).
+Base = declarative_base(metadata=MetaData(schema="deriv_grid_bot"))
 
 
 # ── Enums ────────────────────────────────────────────────────────────────────
@@ -123,14 +126,14 @@ class Order(Base):
     
     # Order details
     symbol = Column(String(32), nullable=False)
-    contract_type = Column(String(16), nullable=False)  # CALL or PUT
+    contract_type = Column(String(16), nullable=False)  # MULTUP or MULTDOWN for current execution
     stake = Column(Float, nullable=False)
-    duration = Column(Integer, nullable=False)  # ticks
-    duration_unit = Column(String(8), default="t")  # t=ticks, s=seconds, m=minutes
+    duration = Column(Integer, nullable=False)  # Zero for open-ended multiplier contracts
+    duration_unit = Column(String(8), default="m")  # "open" for multiplier contracts
     
     # Grid context
     grid_level = Column(Integer)  # Which grid level triggered this (-5, -3, 0, +2, etc.)
-    grid_direction = Column(String(4))  # ABOVE or BELOW
+    grid_direction = Column(String(5))  # ABOVE or BELOW
     
     # Execution state
     status = Column(Enum(OrderStatus), nullable=False, default=OrderStatus.PENDING)
@@ -154,6 +157,7 @@ class Order(Base):
     submission_attempts = Column(Integer, default=0)
     
     account = relationship("BrokerAccount", back_populates="orders")
+    contracts = relationship("Contract", back_populates="order")
     
     __table_args__ = (
         Index("idx_order_status", "status"),
@@ -262,7 +266,7 @@ class DailyTradingState(Base):
 
 
 class GridConfiguration(Base):
-    """Persistent grid strategy configuration per symbol."""
+    """Persistent strategy and grid parameters per symbol."""
     __tablename__ = "grid_configurations"
     
     id = Column(Integer, primary_key=True, index=True)
@@ -270,12 +274,13 @@ class GridConfiguration(Base):
     
     symbol = Column(String(32), nullable=False)
     is_active = Column(Boolean, default=False)
+    strategy_key = Column(String(32), nullable=False, default="legacy_grid", server_default="legacy_grid")
     
     # Grid parameters
     anchor_price = Column(Float)  # Center of the grid (NULL = use current price)
     levels_per_side = Column(Integer, nullable=False, default=10)
     spacing_pips = Column(Float, nullable=False, default=5.0)
-    contract_duration = Column(Integer, default=5)  # ticks
+    contract_duration = Column(Integer, default=5)  # minutes
     stake_per_contract = Column(Float, nullable=False, default=1.0)
     
     # Direction

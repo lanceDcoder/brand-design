@@ -75,7 +75,7 @@ else
     
     # Start backend in background
     python -m app.db.init_db
-    uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload &
+    uvicorn app.api.main:app --host 127.0.0.1 --port 8000 --reload &
     BACKEND_PID=$!
     
     cd ..

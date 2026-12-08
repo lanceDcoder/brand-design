@@ -2,8 +2,8 @@ import type { Metadata } from 'next'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'Deriv Grid Bot - Trading Dashboard',
-  description: 'Automated grid trading bot for Deriv contracts',
+  title: 'Boom 1000 | Deriv Demo Console',
+  description: 'Local demo console for the BOOM1000 confirmed-breakout multiplier strategy.',
 }
 
 export default function RootLayout({
